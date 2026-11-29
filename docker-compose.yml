@@ -10,6 +10,7 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U payments"]
       interval: 5s
@@ -27,7 +28,7 @@ services:
     container_name: payments-nats
     command: ["-js", "-m", "8222"]
     ports:
-      - "4222:42222"
+      - "4222:4222"
       - "8222:8222"
 
 volumes:
