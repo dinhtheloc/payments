@@ -15,6 +15,7 @@ import (
 	"github.com/dinhtheloc/payments/internal/platform/httpx"
 	"github.com/dinhtheloc/payments/internal/platform/logging"
 	"github.com/dinhtheloc/payments/internal/platform/postgres"
+	"github.com/dinhtheloc/payments/internal/wallet"
 )
 
 // version is stamped at build time: go build -ldflags "-X main.version=v1.2.3".
@@ -44,10 +45,7 @@ func main() {
 	}
 	logger.Info("connected to postgres", "max_conns", pool.Config().MaxConns)
 
-	// đăng ký route
 	mux := http.NewServeMux()
-	// ghi log địa chỉ cho client
-	// các method khác GET sẽ tự nhận 405
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -61,9 +59,12 @@ func main() {
 		}
 		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ready"})
 	})
+
+	// The wallet API, and a JSON 404 for everything else.
+	svc := wallet.NewService(wallet.NewStore(pool))
+	wallet.NewHandler(svc).Register(mux)
 	mux.HandleFunc("/", httpx.NotFound)
 
-	// cấu hình server
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: httpx.Chain(mux,
@@ -71,37 +72,30 @@ func main() {
 			httpx.AccessLog(logger),
 			httpx.Recover(logger),
 		),
-		// ngắt các kết nối gửi header quá chậm
 		ReadHeaderTimeout: 5 * time.Second,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
-	// tạo 1 ctx sẽ bị hủy khi process nhận ctrl + c hoặc SIGTERM ( tín hiệu mà docker /kubernetes gửi khi dừng container)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Chạy server trong goroutine
 	go func() {
 		logger.Info("wallet service listening", "addr", srv.Addr)
-		// ListenAndServe là lời gọi chặn, vậy nên phải chạy trong goroutine.
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "err", err)
 			os.Exit(1)
 		}
 	}()
 
-	// chờ tín hiệu
 	<-ctx.Done()
 	logger.Info("shutting down gracefully")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	// tắt an toàn
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown failed", "err", err)
 	}
-
 	logger.Info("server stopped")
 
 	// Close the pool last: requests that were still finishing needed it.
