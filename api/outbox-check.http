@@ -1,0 +1,116 @@
+@baseUrl = http://localhost:8080
+@password = correct horse battery staple
+
+### 1. Tạo user Charlie
+POST {{baseUrl}}/v1/auth/register
+Content-Type: application/json
+
+{"email": "charlie@example.com", "password": "{{password}}"}
+
+### 2. Login Charlie
+# @name charlieLogin
+POST {{baseUrl}}/v1/auth/login
+Content-Type: application/json
+
+{"email": "charlie@example.com", "password": "{{password}}"}
+
+### 3. Mở ví USD cho Charlie  ---> [eventlog: +1 wallet.wallet.created.v1]
+# @name charlieWallet
+POST {{baseUrl}}/v1/wallets
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
+Content-Type: application/json
+
+{"currency": "USD"}
+
+### 4. Tạo user Dave
+POST {{baseUrl}}/v1/auth/register
+Content-Type: application/json
+
+{"email": "dave@example.com", "password": "{{password}}"}
+
+### 5. Login Dave
+# @name daveLogin
+POST {{baseUrl}}/v1/auth/login
+Content-Type: application/json
+
+{"email": "dave@example.com", "password": "{{password}}"}
+
+### 6. Mở ví USD cho Dave  ---> [eventlog: +1 wallet.wallet.created.v1]
+# @name daveWallet
+POST {{baseUrl}}/v1/wallets
+Authorization: Bearer {{daveLogin.response.body.access_token}}
+Content-Type: application/json
+
+{"currency": "USD"}
+
+### 7. Nạp $100 cho Charlie (Idempotency-Key cố định) ---> [eventlog: +1 wallet.deposit.completed.v1]
+POST {{baseUrl}}/v1/wallets/{{charlieWallet.response.body.id}}/deposits
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
+Idempotency-Key: charlie-deposit-fixed-001
+Content-Type: application/json
+
+{"amount": 10000, "currency": "USD"}
+
+### 8. GỬI LẠI Nạp $100 với CÙNG Idempotency-Key ---> [eventlog: KHÔNG có event mới!]
+POST {{baseUrl}}/v1/wallets/{{charlieWallet.response.body.id}}/deposits
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
+Idempotency-Key: charlie-deposit-fixed-001
+Content-Type: application/json
+
+{"amount": 10000, "currency": "USD"}
+
+### 9. Chuyển quá số dư ($999) -> Lỗi 422 ---> [eventlog: KHÔNG có event mới!]
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "from": "{{charlieWallet.response.body.id}}",
+  "to": "{{daveWallet.response.body.id}}",
+  "amount": 99900,
+  "currency": "USD"
+}
+
+### 10. Chuyển hợp lệ $25 cho Dave ---> [eventlog: +1 wallet.transfer.completed.v1]
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "from": "{{charlieWallet.response.body.id}}",
+  "to": "{{daveWallet.response.body.id}}",
+  "amount": 2500,
+  "currency": "USD"
+}
+
+### 11. (Dùng sau khi tắt NATS & eventlog) Chuyển $10 cho Dave
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "from": "{{charlieWallet.response.body.id}}",
+  "to": "{{daveWallet.response.body.id}}",
+  "amount": 1000,
+  "currency": "USD"
+}
+
+### 12. (Dùng sau khi tắt NATS & eventlog) Chuyển thêm $5 cho Dave
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{
+  "from": "{{charlieWallet.response.body.id}}",
+  "to": "{{daveWallet.response.body.id}}",
+  "amount": 500,
+  "currency": "USD"
+}
+
+### 13. Kiểm tra lại số dư Charlie (phải còn $60 = 6000)
+GET {{baseUrl}}/v1/wallets/{{charlieWallet.response.body.id}}/balance
+Authorization: Bearer {{charlieLogin.response.body.access_token}}
