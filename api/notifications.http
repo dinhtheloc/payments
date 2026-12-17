@@ -1,0 +1,198 @@
+# Test notification service. Nó không có API: nó nghe event trên NATS và gửi
+# email qua SMTP vào Mailpit. Nên ta gây ra event qua gateway, rồi xem hộp thư
+# Mailpit (http://localhost:8025) qua API của nó.
+#
+# Cần chạy: docker compose up -d (postgres, redis, nats, mailpit),
+# make run-auth, run-wallet, run-transfer, run-notification, run-gateway.
+@baseUrl = http://localhost:8080
+@authUrl = http://localhost:8082
+@notificationUrl = http://localhost:8084
+@mailpit = http://localhost:8025/api/v1
+@password = correct horse battery staple
+@erin = {{erinRegister.response.body.email}}
+@frank = {{frankRegister.response.body.email}}
+@erinToken = {{erinLogin.response.body.access_token}}
+@frankToken = {{frankLogin.response.body.access_token}}
+@erinWalletId = {{erinWallet.response.body.id}}
+@frankWalletId = {{frankWallet.response.body.id}}
+
+### 0a. Notification còn sống?
+GET {{notificationUrl}}/healthz
+
+### 0b. Sẵn sàng (ping được database)?
+GET {{notificationUrl}}/readyz
+
+### 0c. Dọn hộp thư Mailpit cho dễ đếm
+DELETE {{mailpit}}/messages
+
+# ---------------------------------------------------------------- setup ---
+
+### 1. Đăng ký Erin. Email mới mỗi lần chạy: mỗi user chỉ có 1 ví mỗi loại tiền,
+###    nên user cũ sẽ bị 409 khi mở ví.
+# @name erinRegister
+POST {{baseUrl}}/v1/auth/register
+Content-Type: application/json
+
+{"email": "erin-{{$timestamp}}@example.com", "password": "{{password}}"}
+
+### 2. Login Erin
+# @name erinLogin
+POST {{baseUrl}}/v1/auth/login
+Content-Type: application/json
+
+{"email": "{{erin}}", "password": "{{password}}"}
+
+### 3. Erin là ai? (lấy user ID)
+# @name erinMe
+GET {{baseUrl}}/v1/auth/me
+Authorization: Bearer {{erinToken}}
+
+### 4. Endpoint nội bộ mà notification gọi để tìm email: phải trả email của Erin
+GET {{authUrl}}/internal/users/{{erinMe.response.body.id}}
+
+### 5. User không tồn tại -> 404 (notification coi là lỗi vĩnh viễn -> dead letter)
+GET {{authUrl}}/internal/users/00000000-0000-0000-0000-000000000000
+
+### 6. Ví USD cho Erin
+# @name erinWallet
+POST {{baseUrl}}/v1/wallets
+Authorization: Bearer {{erinToken}}
+Content-Type: application/json
+
+{"currency": "USD"}
+
+### 7. Nạp $100 cho Erin (deposit không gửi mail)
+POST {{baseUrl}}/v1/wallets/{{erinWalletId}}/deposits
+Authorization: Bearer {{erinToken}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{"amount": 10000, "currency": "USD"}
+
+### 8. Đăng ký Frank
+# @name frankRegister
+POST {{baseUrl}}/v1/auth/register
+Content-Type: application/json
+
+{"email": "frank-{{$timestamp}}@example.com", "password": "{{password}}"}
+
+### 9. Login Frank
+# @name frankLogin
+POST {{baseUrl}}/v1/auth/login
+Content-Type: application/json
+
+{"email": "{{frank}}", "password": "{{password}}"}
+
+### 10. Ví USD cho Frank
+# @name frankWallet
+POST {{baseUrl}}/v1/wallets
+Authorization: Bearer {{frankToken}}
+Content-Type: application/json
+
+{"currency": "USD"}
+
+### 11. Ví EUR cho Frank, để thử transfer khác tiền tệ
+# @name frankEurWallet
+POST {{baseUrl}}/v1/wallets
+Authorization: Bearer {{frankToken}}
+Content-Type: application/json
+
+{"currency": "EUR"}
+
+# ------------------------------------------------- case 1: thành công ---
+
+### 12. Erin gửi Frank $15 -> 2 mail:
+###     erin:  "You sent 15.00 USD"      (transfer.completed.v1)
+###     frank: "You received 15.00 USD"  (wallet.transfer.completed.v1)
+# @name okTransfer
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{erinToken}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{"from": "{{erinWalletId}}", "to": "{{frankWalletId}}", "amount": 1500, "currency": "USD"}
+
+### 13. Transfer xong chưa? (chờ state = completed)
+GET {{baseUrl}}{{okTransfer.response.headers.Location}}
+Authorization: Bearer {{erinToken}}
+
+### 14. Hộp thư Erin
+GET {{mailpit}}/search?query=to:{{erin}}
+
+### 15. Hộp thư Frank
+GET {{mailpit}}/search?query=to:{{frank}}
+
+# ------------------------------------------- case 2: thất bại (saga) ---
+
+### 16. Erin gửi $999, quá số dư -> 202, rồi saga từ chối (insufficient_funds)
+###     -> erin: "Your transfer of 999.00 USD didn't go through" (transfer.failed.v1)
+###     Frank KHÔNG nhận mail.
+# @name poorTransfer
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{erinToken}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{"from": "{{erinWalletId}}", "to": "{{frankWalletId}}", "amount": 99900, "currency": "USD"}
+
+### 17. Chờ state = failed, failure_reason = insufficient_funds
+GET {{baseUrl}}{{poorTransfer.response.headers.Location}}
+Authorization: Bearer {{erinToken}}
+
+### 18. USD sang ví EUR -> tiền đã bị giữ, rồi ví nhận từ chối (currency_mismatch),
+###     saga hoàn lại tiền -> mail thất bại cho Erin
+# @name mismatchTransfer
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{erinToken}}
+Idempotency-Key: {{$guid}}
+Content-Type: application/json
+
+{"from": "{{erinWalletId}}", "to": "{{frankEurWallet.response.body.id}}", "amount": 100, "currency": "USD"}
+
+### 19. Chờ state = reversed (không phải failed: đã giữ tiền rồi trả lại),
+###     failure_reason = currency_mismatch
+GET {{baseUrl}}{{mismatchTransfer.response.headers.Location}}
+Authorization: Bearer {{erinToken}}
+
+### 20. Hộp thư Erin: giờ có 3 mail (1 sent, 2 didn't go through)
+GET {{mailpit}}/search?query=to:{{erin}}
+
+# --------------------------------------- case 3: idempotency (retry) ---
+
+### 21. Erin gửi Frank $2 với Idempotency-Key cố định
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{erinToken}}
+Idempotency-Key: erin-to-frank-{{erinWalletId}}
+Content-Type: application/json
+
+{"from": "{{erinWalletId}}", "to": "{{frankWalletId}}", "amount": 200, "currency": "USD"}
+
+### 22. Gửi lại, cùng key -> header Idempotent-Replayed: true, cùng transfer,
+###     Frank vẫn chỉ có đúng 1 mail "You received 2.00 USD"
+POST {{baseUrl}}/v1/transfers
+Authorization: Bearer {{erinToken}}
+Idempotency-Key: erin-to-frank-{{erinWalletId}}
+Content-Type: application/json
+
+{"from": "{{erinWalletId}}", "to": "{{frankWalletId}}", "amount": 200, "currency": "USD"}
+
+### 23. Đếm mail: messages_count = tổng mail, mỗi event đúng 1 lần
+GET {{mailpit}}/messages
+
+# ------------------------------------------------------------ xem mail ---
+
+### 24. Mail mới nhất (subject, to, body). Một transfer ra 2 mail gần như cùng lúc,
+###     nên mail mới nhất có thể là "You sent" hoặc "You received".
+# @name latest
+GET {{mailpit}}/messages?limit=1
+
+### 25. Nội dung đầy đủ, kể cả Message-ID = <event_id@payments.example>
+GET {{mailpit}}/message/{{latest.response.body.messages[0].ID}}
+
+# -------------------------------------------- case 4: dead letter thủ công ---
+# Tắt Mailpit (docker compose stop mailpit), rồi chạy #12 lại: notification
+# NAK và thử lại 5 lần với backoff, sau đó ghi vào bảng dead_letters.
+#   make dead-letters           -> thấy dòng mới
+#   docker compose start mailpit
+#   make replay-dead-letters    -> "dead letters replayed sent=N"
+# Rồi gửi #14/#15 để thấy mail đã tới, và không bị trùng.

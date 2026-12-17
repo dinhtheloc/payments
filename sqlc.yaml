@@ -22,6 +22,7 @@ sql:
               pointer: true
           - db_type: timestamptz
             go_type: time.Time
+            
   - engine: postgresql
     schema: db/auth/migrations
     queries: db/auth/queries
@@ -31,6 +32,7 @@ sql:
         out: internal/auth/authdb
         sql_package: pgx/v5
         overrides: *overrides
+
   - engine: postgresql
     schema: db/transfer/migrations
     queries: db/transfer/queries
@@ -38,5 +40,15 @@ sql:
       go:
         package: transferdb
         out: internal/transfer/transferdb
+        sql_package: pgx/v5
+        overrides: *overrides
+
+  - engine: postgresql
+    schema: db/notification/migrations
+    queries: db/notification/queries
+    gen:
+      go:
+        package: notificationdb
+        out: internal/notification/notificationdb
         sql_package: pgx/v5
         overrides: *overrides
